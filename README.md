@@ -89,3 +89,7 @@ There is no language model inside Perpetual. Your agent only names the tool.
 ```bash
 uv sync && uv run pytest
 ```
+
+## License
+
+[MIT](LICENSE)
