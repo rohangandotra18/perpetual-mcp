@@ -9,11 +9,11 @@ import uuid
 from pathlib import Path
 
 import mcp.types as t
-from mcp import Client, StdioServerParameters
 from mcp.server.lowlevel import NotificationOptions, Server
 from mcp.server.stdio import stdio_server
 
 from . import miner
+from .connect import NeedsSignIn, is_perpetual, open_client, root_cause, sign_in
 from .store import Store
 
 START_TIMEOUT, MAX_STEP_TEXT, MAX_NAME = 25, 8_000, 48  # 48 leaves room for a client's own prefix
@@ -24,6 +24,9 @@ When the same steps have been repeated at least 3 times, perpetual_suggest shows
 perpetual_create_tool turns them into one tool. Show the user the steps and the fixed values, and
 get their agreement, before creating a tool. After finishing a multi-step chore you have done before,
 check perpetual_suggest. Prefer an existing compiled tool over repeating its steps."""
+
+
+REVIEW = t.Prompt(name="review", description="See which steps you keep repeating, and combine them into one tool")
 
 
 def text_result(text, error=False):
@@ -40,18 +43,6 @@ def output_of(result):
         return data if isinstance(data, (dict, list)) else {"text": text}
     except ValueError:
         return {"text": text}
-
-
-def expand(value):
-    """Fill ${NAME} from the environment, so secrets can stay out of the config file."""
-    if isinstance(value, str):
-        missing = [n for n in re.findall(r"\$\{(\w+)\}", value) if n not in os.environ]
-        if missing:
-            raise ValueError(f"environment variable {missing[0]} is not set")
-        return re.sub(r"\$\{(\w+)\}", lambda m: os.environ[m[1]], value)
-    if isinstance(value, dict):
-        return {k: expand(v) for k, v in value.items()}
-    return [expand(v) for v in value] if isinstance(value, list) else value
 
 
 def own_tools():
@@ -93,28 +84,16 @@ class Perpetual:
         self.ready = {name: asyncio.Event() for name in servers}
         self.own = {tool.name: tool for tool in own_tools()}
         self.client_session, self.known = None, set(store.tools())
-        self.mcp = Server("perpetual", version="0.2.1", instructions=INSTRUCTIONS + self.offers(),
-                          on_list_tools=self.on_list, on_call_tool=self.on_call)
+        self.mcp = Server("perpetual", version="0.3.0", instructions=INSTRUCTIONS + self.offers(),
+                          on_list_tools=self.on_list, on_call_tool=self.on_call,
+                          on_list_prompts=self.on_list_prompts, on_get_prompt=self.on_get_prompt)
 
     # ---- the user's other servers ----
-
-    def target(self, cfg):
-        if isinstance(cfg, dict):
-            if cfg.get("url"):
-                if not cfg.get("headers"):
-                    return expand(cfg["url"])
-                import httpx2
-                from mcp.client.streamable_http import streamable_http_client
-                return streamable_http_client(expand(cfg["url"]),
-                                              http_client=httpx2.AsyncClient(headers=expand(cfg["headers"])))
-            return StdioServerParameters(command=expand(cfg["command"]), args=expand(cfg.get("args", [])),
-                                         env={**os.environ, **expand(cfg.get("env", {}))}, cwd=cfg.get("cwd"))
-        return cfg  # an in-process server, used by the tests
 
     async def connect(self, name, cfg):
         """Each server lives in its own task, so one that breaks cannot take the others down."""
         try:
-            async with Client(self.target(cfg)) as client:
+            async with open_client(cfg, self.store.home) as client:
                 cursor = None
                 while True:
                     page = await client.list_tools(cursor=cursor)
@@ -130,9 +109,9 @@ class Perpetual:
                 self.ready[name].set()
                 await self.stop.wait()
         except Exception as e:  # noqa: BLE001
-            while isinstance(e, BaseExceptionGroup):
-                e = e.exceptions[0]
-            self.errors[name] = f"{type(e).__name__}: {e}"
+            e = root_cause(e)
+            self.errors[name] = (f"needs a sign-in. Run: perpetual-mcp login {name}" if isinstance(e, NeedsSignIn)
+                                 else f"{type(e).__name__}: {e}")
             print(f"[perpetual] {name}: {self.errors[name]}", file=sys.stderr, flush=True)
         finally:
             self.clients.pop(name, None)
@@ -158,6 +137,17 @@ class Perpetual:
         await self.wait_ready()
         passed = [tool.model_copy(update={"name": name}) for name, (_, tool) in self.routes.items()]
         return t.ListToolsResult(tools=[*self.own.values(), *map(self.compiled_tool, self.store.tools().items()), *passed])
+
+    async def on_list_prompts(self, ctx, params):
+        return t.ListPromptsResult(prompts=[REVIEW])
+
+    async def on_get_prompt(self, ctx, params):
+        if params.name != REVIEW.name:
+            raise ValueError(f"Unknown prompt: {params.name}")
+        return t.GetPromptResult(messages=[t.PromptMessage(role="user", content=t.TextContent(type="text", text=(
+            "Call perpetual_suggest and show me which steps I keep repeating: what stays fixed, what I would type in, "
+            "and whether any step sends, changes or deletes something. Say which are worth combining. "
+            "Don't create a tool until I pick one.")))])
 
     def compiled_tool(self, item):
         name, row = item
@@ -364,8 +354,7 @@ def load_servers(path: Path):
         return {}
     servers = json.loads(path.read_text()).get("mcpServers", {})
     # Never start Perpetual inside itself.
-    return {n: c for n, c in servers.items()
-            if "perpetual-mcp" not in [Path(str(x)).name for x in [c.get("command"), *c.get("args", [])]]}
+    return {n: c for n, c in servers.items() if not is_perpetual(c)}
 
 
 async def main(config: Path, home: Path):
@@ -381,5 +370,30 @@ def cli():
     home = Path(os.environ.get("PERPETUAL_HOME", "~/.perpetual")).expanduser()
     p = argparse.ArgumentParser(prog="perpetual-mcp", description="MCP server that turns repeated tool calls into new tools")
     p.add_argument("--config", type=Path, default=home / "config.json", help="JSON file with an mcpServers section")
+    sub = p.add_subparsers(dest="command", title="commands", description="With no command, it runs as an MCP server.")
+    sub.add_parser("setup", help="move the servers you already use behind Perpetual").add_argument(
+        "--yes", action="store_true", help="don't ask before making the changes")
+    sub.add_parser("undo", help="put everything back the way it was before setup")
+    sub.add_parser("login", help="sign in to a server in your browser").add_argument("server")
     args = p.parse_args()
-    asyncio.run(main(args.config.expanduser(), home))
+    if not args.command:
+        return asyncio.run(main(args.config.expanduser(), home))
+    from . import setup
+    try:
+        if args.command == "setup":
+            code = asyncio.run(setup.setup(Path.home(), home, args.yes))
+        elif args.command == "undo":
+            code = setup.undo(Path.home(), home)
+        else:
+            servers = load_servers(args.config.expanduser())
+            if args.server not in servers:
+                raise ValueError(f"No server named {args.server}. You have: {', '.join(servers) or 'none'}")
+            asyncio.run(sign_in(servers[args.server], home))
+            print(f"Signed in to {args.server}. Restart your agent to use it.")
+            code = 0
+    except KeyboardInterrupt:
+        code = 130
+    except Exception as e:  # noqa: BLE001
+        print(f"Error: {root_cause(e)}", file=sys.stderr)
+        code = 1
+    sys.exit(code)

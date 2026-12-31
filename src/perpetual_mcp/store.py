@@ -28,6 +28,7 @@ def shorten(value, limit):
 
 class Store:
     def __init__(self, home: Path):
+        self.home = home
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = home / "perpetual.db"
         self.db = sqlite3.connect(path, timeout=10, isolation_level=None)

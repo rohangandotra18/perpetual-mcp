@@ -28,9 +28,33 @@ Once you agree, the agent creates `post_ticket_history`. It takes one input, `cu
 
 ## Install
 
-You need [uv](https://docs.astral.sh/uv/) and Python 3.11 or newer.
+You need [uv](https://docs.astral.sh/uv/). Then run:
 
-1. List the servers you want Perpetual to watch in `~/.perpetual/config.json`. It uses the same format as Claude Desktop and `.mcp.json`:
+```bash
+uvx --from git+https://github.com/rohangandotra18/perpetual-mcp perpetual-mcp setup
+```
+
+It finds the MCP servers you added to Claude Code (user scope), Claude Desktop and Cursor, and tests each one. It shows you the plan and asks before changing anything. Servers that don't work through Perpetual stay where they are. Restart your apps afterwards.
+
+To put everything back:
+
+```bash
+uvx --from git+https://github.com/rohangandotra18/perpetual-mcp perpetual-mcp undo
+```
+
+Good to know:
+
+- Moved servers become available in every app that setup changed.
+- Moved tools get new names, so you will be asked to allow them again.
+- Servers in a project's `.mcp.json`, and connectors you added on claude.ai, are not moved.
+
+### Servers with a browser sign-in
+
+Setup offers to sign you in. To sign in again later, use the same command with `login` and the server's name in place of `setup`. The sign-in is saved in `~/.perpetual/oauth.sqlite3`, unencrypted but readable only by your user account.
+
+### By hand
+
+List servers in `~/.perpetual/config.json`, in the same format as `.mcp.json`. `${NAME}` and `${NAME:-default}` are filled from your environment.
 
 ```json
 {
@@ -45,13 +69,15 @@ You need [uv](https://docs.astral.sh/uv/) and Python 3.11 or newer.
 }
 ```
 
-2. Add Perpetual to your agent. For Claude Code:
+Then add Perpetual to your agent and remove those servers from its own list:
 
 ```bash
 claude mcp add --scope user perpetual -- uvx --from git+https://github.com/rohangandotra18/perpetual-mcp perpetual-mcp
 ```
 
-3. Remove those servers from your agent's own list, so their calls go through Perpetual.
+## Use
+
+Work as usual. To see what you keep repeating, run `/mcp__perpetual__review` in Claude Code, or ask your agent "Have I repeated any steps you could combine?"
 
 ## Tools
 
@@ -109,11 +135,12 @@ There is no language model inside Perpetual. Your agent only names the tool.
 
 ## Limits
 
-- Your agent is told about repeated steps when a session starts, but it may not mention them. Ask it: "Have I repeated any steps you could combine?"
+- Your agent is told about repeated steps when a session starts, but it may not mention them. Use the review command to check.
 - Results over 20,000 characters are logged with their long text shortened.
 - Tools run in a straight line, with no branches or loops.
 - A value that happened to be the same three times is treated as fixed. Dates are the usual case, so check them. Your agent can turn any fixed value into an input.
-- It passes tools through, but not prompts, resources or questions from the servers behind it. Servers that need a browser sign-in are not supported.
+- It passes tools through, but not prompts, resources or questions from the servers behind it.
+- A server that only accepts pre-registered apps cannot be signed in to.
 
 ## Test
 

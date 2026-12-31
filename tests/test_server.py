@@ -170,3 +170,11 @@ def test_offers_in_its_own_instructions_and_never_in_results(tmp_path):
             async with Client(params(tmp_path)) as client:
                 assert (" -> ".join(STEPS) in client.instructions) is expected
     asyncio.run(asyncio.wait_for(go(), 50))
+
+
+def test_review_command(tmp_path):
+    async def go():
+        async with Client(params(tmp_path)) as client:
+            assert [p.name for p in (await client.list_prompts()).prompts] == ["review"]
+            assert "perpetual_suggest" in (await client.get_prompt("review")).messages[0].content.text
+    asyncio.run(asyncio.wait_for(go(), 50))
