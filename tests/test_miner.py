@@ -75,3 +75,17 @@ def test_traces_values_through_a_big_result(tmp_path):
         store.log("s", "b", {"url": url}, {"text": "page"}, True)
     [s] = miner.suggest(store.calls(), SCHEMAS)
     assert s["steps"][1]["args"]["url"] == {"from_step": 0, "path": ["results", 0, "url"]}
+
+
+def test_traces_a_link_opened_without_its_section():
+    runs = [[("a", {"q": f"q{i}"}, {"hits": [{"url": f"https://example.com/p{i}#usage"}]}),
+             ("b", {"url": f"https://example.com/p{i}"}, {"text": "page"})] for i in range(4)]
+    [s] = miner.suggest(log(*runs, gap=1), SCHEMAS)  # back to back, so b -> a also repeats
+    assert [x["tool"] for x in s["steps"]] == ["a", "b"]
+    src = s["steps"][1]["args"]["url"]
+    assert miner.read({"hits": [{"url": "https://example.com/new#top"}]}, src) == "https://example.com/new"
+
+
+def test_unrelated_neighbours_are_not_a_sequence():
+    runs = [[("a", {"q": f"one {i}"}, {}), ("b", {"q": f"two {i}"}, {})] for i in range(3)]
+    assert miner.suggest(log(*runs), SCHEMAS) == []

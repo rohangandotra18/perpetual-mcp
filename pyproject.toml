@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "perpetual-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "An MCP server that watches your agent's tool calls and turns repeated steps into one new tool"
 readme = "README.md"
 license = "MIT"

@@ -2,9 +2,9 @@
 
 An MCP server that watches the steps your agent repeats and turns them into one tool.
 
-It sits between your agent (Claude Code, Claude Desktop, Cursor) and the MCP servers you already use. It passes every call through and keeps a log on your computer. When the same steps have run three times, it tells your agent, which can offer to combine them.
+It sits between your agent (Claude Code, Claude Desktop, Cursor) and the MCP servers you already use. It passes every call through and keeps a log on your computer. When the same steps have run three times, you can ask your agent to combine them.
 
-In a [test on Microsoft's live documentation server](#does-it-save-tokens), a combined tool returned the same page with 57% fewer tokens and half the calls.
+In a [test on Microsoft's live documentation server](#does-it-save-tokens), real Claude Code sessions used 33% fewer tokens in total with a combined tool.
 
 It grew out of [Perpetual](https://github.com/rohangandotra18/perpetual), a hackathon agent built by [Rohan Gandotra](https://github.com/rohangandotra18) and [sharique2004](https://github.com/sharique2004). That version ran on nine demo tools and needed MongoDB Atlas and a Gemini key. This one is new code that works with real MCP servers and needs neither.
 
@@ -67,7 +67,18 @@ claude mcp add --scope user perpetual -- uvx --from git+https://github.com/rohan
 
 It can, when an early step returns a lot of text that is only needed to find the next step. The combined tool keeps that text out of the conversation.
 
-The chore measured here is searching Microsoft Learn and opening the top result, for 10 questions not used to build the tool:
+The chore measured here is searching Microsoft Learn and opening the top result.
+
+**Real sessions.** Three new questions, each asked once in Claude Code (Sonnet 5) with Perpetual and once without. Claude chose the combined tool by itself:
+
+| Three sessions, added up | Without | With Perpetual |
+|---|---|---|
+| All tokens, including cached | 579,770 | 390,127 (33% fewer) |
+| Cost reported by Claude Code | $0.43 | $0.27 (39% less) |
+
+This is a small sample. On one question, Claude alone skipped the top result for a more useful page, while the combined tool opened the top one. That is the trade: a combined tool does not stop to think between steps.
+
+**Tool traffic only.** Ten questions run by a script, with no language model:
 
 | | Step by step | Combined tool |
 |---|---|---|
@@ -77,7 +88,7 @@ The chore measured here is searching Microsoft Learn and opening the top result,
 
 Savings per question ranged from 36% to 86%. Run it yourself with `uv run python benchmarks/docs_lookup.py`; the pages are live, so numbers will move.
 
-What this does not show: tokens are estimated as characters divided by 4, only tool calls and results are counted, and no language model was involved. It also assumes the top result is the one you want. Perpetual's own tools add about 640 tokens of descriptions, so it costs more than it saves if you never repeat a chore. `perpetual_status` shows your own running total.
+What this does not show: tokens are estimated as characters divided by 4, only tool calls and results are counted, and the script always opens the top result. It also assumes the top result is the one you want. Perpetual's own tools add about 640 tokens of descriptions, so it costs more than it saves if you never repeat a chore. `perpetual_status` shows your own running total.
 
 ## How it finds a tool
 
@@ -98,7 +109,7 @@ There is no language model inside Perpetual. Your agent only names the tool.
 
 ## Limits
 
-- A suggestion is offered once. After that, call `perpetual_suggest` to see it again.
+- Your agent is told about repeated steps when a session starts, but it may not mention them. Ask it: "Have I repeated any steps you could combine?"
 - Results over 20,000 characters are logged with their long text shortened.
 - Tools run in a straight line, with no branches or loops.
 - A value that happened to be the same three times is treated as fixed. Dates are the usual case, so check them. Your agent can turn any fixed value into an input.

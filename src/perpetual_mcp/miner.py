@@ -6,6 +6,7 @@ For every argument in a repeated sequence, compare its values across all the tim
   different every time                -> make it an input of the new tool
   written or picked by the agent
   after reading earlier results       -> stop the sequence before this step
+A step that shares nothing with the steps before it also ends the sequence: it starts a new chore.
 """
 import json
 
@@ -73,7 +74,19 @@ def find_source(values, runs, k):
             if path and type(v) is type(values[0]) and v == values[0] and "_truncated" not in path and all(
                     dig(run[j]["result"], path) == val for run, val in zip(runs, values)):
                 return {"from_step": j, "path": list(path)}
+    if all(isinstance(v, str) and v.startswith("http") for v in values):  # agents often drop a link's #section
+        for j in range(k - 1, -1, -1):
+            for path, _ in leaves(runs[0][j]["result"]):
+                src = {"from_step": j, "path": list(path), "drop_section": True}
+                if path and all(read(run[j]["result"], src) == v for run, v in zip(runs, values)):
+                    return src
     return None
+
+
+def read(output, src):
+    """The value a step takes from an earlier step's result."""
+    value = dig(output, src["path"])
+    return value.partition("#")[0] if src.get("drop_section") and isinstance(value, str) else value
 
 
 def dig(value, path):
@@ -126,6 +139,8 @@ def compile_runs(runs, schemas):
                 name = key if key not in taken else f"{key}_{k + 1}"
                 args[key] = {"input": name}
                 new.append((values, name))
+        if k and args and len(new) == len(args) and not any(HIDDEN in json.dumps(run[k]["args"]) for run in runs):
+            return finish(steps, inputs)
         for values, name in new:
             key = next(a for a, b in args.items() if b == {"input": name})
             inputs[name] = {"schema": plain_schema(schemas.get(tool, {}), key), "required": MISSING not in values}

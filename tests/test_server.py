@@ -112,16 +112,11 @@ def test_config_skips_only_perpetual_itself(tmp_path):
     assert list(load_servers(cfg)) == ["other"]
 
 
-def test_offers_once_and_returns_only_the_steps_asked_for(tmp_path):
+def test_returns_only_the_steps_asked_for(tmp_path):
     async def go():
         async with Client(params(tmp_path)) as client:
             for customer in ("acme", "globex", "initech"):
                 await chore(client, customer)
-            find = ("office__find_ticket", {"customer": "hooli"})
-            first = await client.call_tool(*find)
-            assert "have run 3 times" in text(first) and '"open"' in first.content[0].text
-            assert "[Perpetual]" not in text(await client.call_tool(*find))
-
             base = {"suggestion": 1, "steps": STEPS, "description": "d"}
             assert (await client.call_tool("perpetual_create_tool", {**base, "name": "bad", "show_steps": [4]})).is_error
             assert not (await client.call_tool("perpetual_create_tool", {**base, "name": "quiet"})).is_error
@@ -162,3 +157,16 @@ def test_opens_a_database_from_the_first_version(tmp_path):
     store = Store(tmp_path)
     store.record_use("old", True, 40)
     assert store.tools()["old"]["hidden_chars"] == 40
+
+
+def test_offers_in_its_own_instructions_and_never_in_results(tmp_path):
+    async def go():
+        async with Client(params(tmp_path)) as client:
+            for customer in ("acme", "globex", "initech", "hooli"):
+                await chore(client, customer)
+            found = text(await client.call_tool("office__find_ticket", {"customer": "acme"}))
+            assert "erpetual" not in found and "earlier sessions" not in client.instructions
+        for expected in (True, True, True, False):
+            async with Client(params(tmp_path)) as client:
+                assert (" -> ".join(STEPS) in client.instructions) is expected
+    asyncio.run(asyncio.wait_for(go(), 50))

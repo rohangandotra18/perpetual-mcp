@@ -40,7 +40,7 @@ class Store:
             create table if not exists tools (
                 name text primary key, spec text, created real,
                 calls integer default 0, failures integer default 0, last_used real);
-            create table if not exists offered (steps text primary key);
+            create table if not exists offers (steps text primary key, times integer);
         """)
         if "hidden_chars" not in {r["name"] for r in self.db.execute("pragma table_info(tools)")}:
             self.db.execute("alter table tools add column hidden_chars integer default 0")
@@ -78,9 +78,10 @@ class Store:
         self.db.execute("update tools set calls = calls + 1, failures = failures + ?, last_used = ?, "
                         "hidden_chars = hidden_chars + ? where name = ?", (int(not ok), time.time(), hidden_chars, name))
 
-    def first_offer(self, steps):
-        """True the first time a sequence is offered, so a user who says no is not asked again."""
-        return self.db.execute("insert or ignore into offered values (?)", (json.dumps(steps),)).rowcount > 0
+    def count_offer(self, steps):
+        """How many sessions have now been told about this sequence, so nobody is asked forever."""
+        return self.db.execute("insert into offers values (?, 1) on conflict do update set times = times + 1 "
+                               "returning times", (json.dumps(steps),)).fetchall()[0][0]
 
     def forget_calls(self):
         return self.db.execute("delete from calls").rowcount

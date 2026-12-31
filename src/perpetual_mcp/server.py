@@ -17,7 +17,7 @@ from . import miner
 from .store import Store
 
 START_TIMEOUT, MAX_STEP_TEXT, MAX_NAME = 25, 8_000, 48  # 48 leaves room for a client's own prefix
-OFFER_CALLS = 1_000  # offers are checked on every call, so they look at recent calls only
+OFFER_CALLS, OFFER_SESSIONS = 2_000, 3  # how much log to check at startup; how many sessions hear about a sequence
 
 INSTRUCTIONS = """Perpetual passes calls through to the user's other MCP servers and remembers them.
 When the same steps have been repeated at least 3 times, perpetual_suggest shows them and
@@ -93,7 +93,7 @@ class Perpetual:
         self.ready = {name: asyncio.Event() for name in servers}
         self.own = {tool.name: tool for tool in own_tools()}
         self.client_session, self.known = None, set(store.tools())
-        self.mcp = Server("perpetual", version="0.2.0", instructions=INSTRUCTIONS,
+        self.mcp = Server("perpetual", version="0.2.1", instructions=INSTRUCTIONS + self.offers(),
                           on_list_tools=self.on_list, on_call_tool=self.on_call)
 
     # ---- the user's other servers ----
@@ -193,20 +193,24 @@ class Perpetual:
             return text_result(f"Unknown tool: {name}", True)
         result = await self.forward(name, args)
         self.store.log(self.session_id, name, args, output_of(result), not result.is_error)
-        if not result.is_error and (offer := self.offer(name)):
-            result = result.model_copy(update={"content": [*result.content, t.TextContent(type="text", text=offer)]})
         return result
 
-    def offer(self, tool):
-        """A note, shown once per sequence, when the agent starts a sequence it has already repeated.
+    def offers(self):
+        """Repeated steps to mention, as part of this server's own instructions.
 
-        Waiting for the next start means the note never cuts a sequence short while it is still running."""
-        for s in self.suggestions(OFFER_CALLS):
+        Never put this in another server's result: agents rightly read that as a prompt injection."""
+        servers = tuple(re.sub(r"[^A-Za-z0-9_-]", "_", f"{name}__") for name in self.servers)
+        calls = self.store.calls(limit=OFFER_CALLS)
+        schemas = {c["tool"]: {} for c in calls if c["tool"].startswith(servers)}
+        lines = []
+        for s in miner.suggest(calls, schemas, [r["spec"] for r in self.store.tools().values()])[:3]:
             steps = [step["tool"] for step in s["steps"]]
-            if steps[0] == tool and self.store.first_offer(steps):
-                return (f"[Perpetual] These steps have run {s['repeats']} times: {' -> '.join(steps)}. "
-                        "perpetual_suggest shows how they could become one tool, if the user wants that.")
-        return None
+            if self.store.count_offer(steps) <= OFFER_SESSIONS:
+                lines.append(f"- {' -> '.join(steps)} (repeated {s['repeats']} times)")
+        if not lines:
+            return ""
+        return ("\n\nSteps from earlier sessions that could become one tool:\n" + "\n".join(lines) +
+                "\nAfter finishing the user's request, mention this once and offer to show them with perpetual_suggest.")
 
     async def run_compiled(self, spec, given):
         """Run every step. Returns the result and how many characters of step output were left out of it."""
@@ -234,7 +238,7 @@ class Perpetual:
                     elif "default" in spec["inputs"][src["input"]]:
                         args[key] = spec["inputs"][src["input"]]["default"]
                 else:
-                    args[key] = miner.dig(outputs[src["from_step"]], src["path"])
+                    args[key] = miner.read(outputs[src["from_step"]], src)
                     if args[key] is miner.MISSING:
                         where = ".".join(map(str, src["path"]))
                         return stopped(f"step {src['from_step'] + 1} returned no '{where}' to use as '{key}'")
@@ -256,9 +260,9 @@ class Perpetual:
 
     # ---- Perpetual's own tools ----
 
-    def suggestions(self, limit=-1):
+    def suggestions(self):
         schemas = {name: tool.input_schema or {} for name, (_, tool) in self.routes.items()}
-        return miner.suggest(self.store.calls(limit=limit), schemas, [r["spec"] for r in self.store.tools().values()])
+        return miner.suggest(self.store.calls(), schemas, [r["spec"] for r in self.store.tools().values()])
 
     async def perpetual_suggest(self):
         found = self.suggestions()
@@ -275,7 +279,8 @@ class Perpetual:
                     elif "input" in src:
                         lines.append(f"       {key}: input '{src['input']}'")
                     else:
-                        lines.append(f"       {key}: from step {src['from_step'] + 1}, {'.'.join(map(str, src['path']))}")
+                        lines.append(f"       {key}: from step {src['from_step'] + 1}, {'.'.join(map(str, src['path']))}"
+                                     + (", without its #section" if src.get("drop_section") else ""))
             out.append("\n".join(lines))
         return text_result("\n\n".join(out))
 
