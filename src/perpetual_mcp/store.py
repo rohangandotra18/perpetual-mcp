@@ -17,6 +17,15 @@ def hide_secrets(value):
     return [hide_secrets(v) for v in value] if isinstance(value, list) else value
 
 
+def shorten(value, limit):
+    """Cut long strings but keep the structure, so ids and links in a big result can still be traced."""
+    if isinstance(value, dict):
+        return {k: shorten(v, limit) for k, v in value.items()}
+    if isinstance(value, list):
+        return [shorten(v, limit) for v in value]
+    return value[:limit] + " [cut by perpetual]" if isinstance(value, str) and len(value) > limit else value
+
+
 class Store:
     def __init__(self, home: Path):
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -31,19 +40,28 @@ class Store:
             create table if not exists tools (
                 name text primary key, spec text, created real,
                 calls integer default 0, failures integer default 0, last_used real);
+            create table if not exists offered (steps text primary key);
         """)
+        if "hidden_chars" not in {r["name"] for r in self.db.execute("pragma table_info(tools)")}:
+            self.db.execute("alter table tools add column hidden_chars integer default 0")
 
     def log(self, session, tool, args, output, ok):
-        result = json.dumps(hide_secrets(output), default=str)
-        if len(result) > MAX_RESULT:  # too big to trace values through; keep the start for reference
+        output = hide_secrets(output)
+        result = json.dumps(output, default=str)
+        for limit in (2_000, 500, 200):
+            if len(result) > MAX_RESULT:
+                result = json.dumps(shorten(output, limit), default=str)
+        if len(result) > MAX_RESULT:  # still too big to trace values through; keep the start
             result = json.dumps({"_truncated": result[:MAX_RESULT]})
         self.db.execute(
             "insert into calls (session, ts, tool, args, result, ok) values (?,?,?,?,?,?)",
             (session, time.time(), tool, json.dumps(hide_secrets(args), default=str), result, int(ok)))
 
-    def calls(self, days=30):
+    def calls(self, days=30, limit=-1):
+        """The log, oldest first within each session. A limit keeps only the newest calls."""
         self.db.execute("delete from calls where ts < ?", (time.time() - days * 86400,))
-        rows = self.db.execute("select * from calls order by session, id").fetchall()
+        rows = self.db.execute("select * from (select * from calls order by id desc limit ?) order by session, id",
+                               (limit,)).fetchall()
         return [{**dict(r), "args": json.loads(r["args"]), "result": json.loads(r["result"])} for r in rows]
 
     def tools(self):
@@ -56,9 +74,13 @@ class Store:
     def delete_tool(self, name):
         return self.db.execute("delete from tools where name = ?", (name,)).rowcount > 0
 
-    def record_use(self, name, ok):
-        self.db.execute("update tools set calls = calls + 1, failures = failures + ?, last_used = ? where name = ?",
-                        (int(not ok), time.time(), name))
+    def record_use(self, name, ok, hidden_chars=0):
+        self.db.execute("update tools set calls = calls + 1, failures = failures + ?, last_used = ?, "
+                        "hidden_chars = hidden_chars + ? where name = ?", (int(not ok), time.time(), hidden_chars, name))
+
+    def first_offer(self, steps):
+        """True the first time a sequence is offered, so a user who says no is not asked again."""
+        return self.db.execute("insert or ignore into offered values (?)", (json.dumps(steps),)).rowcount > 0
 
     def forget_calls(self):
         return self.db.execute("delete from calls").rowcount

@@ -17,11 +17,13 @@ from . import miner
 from .store import Store
 
 START_TIMEOUT, MAX_STEP_TEXT, MAX_NAME = 25, 8_000, 48  # 48 leaves room for a client's own prefix
+OFFER_CALLS = 1_000  # offers are checked on every call, so they look at recent calls only
 
 INSTRUCTIONS = """Perpetual passes calls through to the user's other MCP servers and remembers them.
 When the same steps have been repeated at least 3 times, perpetual_suggest shows them and
 perpetual_create_tool turns them into one tool. Show the user the steps and the fixed values, and
-get their agreement, before creating a tool. Prefer an existing compiled tool over repeating its steps."""
+get their agreement, before creating a tool. After finishing a multi-step chore you have done before,
+check perpetual_suggest. Prefer an existing compiled tool over repeating its steps."""
 
 
 def text_result(text, error=False):
@@ -43,7 +45,10 @@ def output_of(result):
 def expand(value):
     """Fill ${NAME} from the environment, so secrets can stay out of the config file."""
     if isinstance(value, str):
-        return re.sub(r"\$\{(\w+)\}", lambda m: os.environ.get(m[1], ""), value)
+        missing = [n for n in re.findall(r"\$\{(\w+)\}", value) if n not in os.environ]
+        if missing:
+            raise ValueError(f"environment variable {missing[0]} is not set")
+        return re.sub(r"\$\{(\w+)\}", lambda m: os.environ[m[1]], value)
     if isinstance(value, dict):
         return {k: expand(v) for k, v in value.items()}
     return [expand(v) for v in value] if isinstance(value, list) else value
@@ -66,7 +71,10 @@ def own_tools():
               "description": {"type": "string", "description": "What the tool does and when to use it"},
               "ask_for": {"type": "array", "items": {"type": "string"},
                           "description": "Fixed values to make inputs instead, such as '2.since' for argument "
-                                         "'since' of step 2. Use this for dates."}},
+                                         "'since' of step 2. Use this for dates."},
+              "show_steps": {"type": "array", "items": {"type": "integer"},
+                             "description": "Step numbers whose results the tool returns. Default: only the last. "
+                                            "Add a step if its result is needed to answer the user."}},
              ("suggestion", "steps", "name", "description"), read_only_hint=False, destructive_hint=False),
         tool("perpetual_delete_tool", "Delete a compiled tool.", {"name": {"type": "string"}}, ("name",),
              read_only_hint=False, destructive_hint=True),
@@ -85,7 +93,7 @@ class Perpetual:
         self.ready = {name: asyncio.Event() for name in servers}
         self.own = {tool.name: tool for tool in own_tools()}
         self.client_session, self.known = None, set(store.tools())
-        self.mcp = Server("perpetual", version="0.1.0", instructions=INSTRUCTIONS,
+        self.mcp = Server("perpetual", version="0.2.0", instructions=INSTRUCTIONS,
                           on_list_tools=self.on_list, on_call_tool=self.on_call)
 
     # ---- the user's other servers ----
@@ -178,25 +186,40 @@ class Perpetual:
                 return text_result(str(e), True)
         compiled = self.store.tools().get(name)
         if compiled:
-            result = await self.run_compiled(compiled["spec"], args)
-            self.store.record_use(name, not result.is_error)
+            result, hidden_chars = await self.run_compiled(compiled["spec"], args)
+            self.store.record_use(name, not result.is_error, hidden_chars)
             return result
         if name not in self.routes:
             return text_result(f"Unknown tool: {name}", True)
         result = await self.forward(name, args)
         self.store.log(self.session_id, name, args, output_of(result), not result.is_error)
+        if not result.is_error and (offer := self.offer(name)):
+            result = result.model_copy(update={"content": [*result.content, t.TextContent(type="text", text=offer)]})
         return result
 
+    def offer(self, tool):
+        """A note, shown once per sequence, when the agent starts a sequence it has already repeated.
+
+        Waiting for the next start means the note never cuts a sequence short while it is still running."""
+        for s in self.suggestions(OFFER_CALLS):
+            steps = [step["tool"] for step in s["steps"]]
+            if steps[0] == tool and self.store.first_offer(steps):
+                return (f"[Perpetual] These steps have run {s['repeats']} times: {' -> '.join(steps)}. "
+                        "perpetual_suggest shows how they could become one tool, if the user wants that.")
+        return None
+
     async def run_compiled(self, spec, given):
+        """Run every step. Returns the result and how many characters of step output were left out of it."""
         missing = [k for k, v in spec["inputs"].items() if v["required"] and k not in given]
         if missing:
-            return text_result(f"Missing input: {', '.join(missing)}", True)
-        outputs, report = [], []
+            return text_result(f"Missing input: {', '.join(missing)}", True), 0
+        outputs, report, content, hidden_chars = [], [], [], 0
+        show = spec.get("show", range(1, len(spec["steps"]) + 1))  # tools made before 0.2 show every step
 
         def stopped(why):
             done = "\n\n".join(report) or "No step ran."
             return text_result(f"Stopped at step {len(outputs) + 1} of {len(spec['steps'])}: {why}\n"
-                               f"Steps already done were not undone.\n\n{done}", True)
+                               f"Steps already done were not undone.\n\n{done}", True), 0
 
         for n, step in enumerate(spec["steps"], 1):
             if step["tool"] not in self.routes:
@@ -220,16 +243,22 @@ class Perpetual:
             if result.is_error:
                 return stopped(text)
             outputs.append(output_of(result))
+            if n in show:
+                content += [t.TextContent(type="text", text=f"Step {n}, {step['tool']}:"), *result.content]
+            else:
+                hidden_chars += len(text)
             if len(text) > MAX_STEP_TEXT:
                 text = text[:MAX_STEP_TEXT] + " [cut]"
-            report.append(f"Step {n}, {step['tool']}:\n{text}")
-        return text_result("\n\n".join(report))
+            report.append(f"Step {n}, {step['tool']}:\n{text}")  # only shown if a later step fails
+        if len(show) < len(spec["steps"]):
+            content.insert(0, t.TextContent(type="text", text=f"All {len(spec['steps'])} steps ran."))
+        return t.CallToolResult(content=content), hidden_chars
 
     # ---- Perpetual's own tools ----
 
-    def suggestions(self):
+    def suggestions(self, limit=-1):
         schemas = {name: tool.input_schema or {} for name, (_, tool) in self.routes.items()}
-        return miner.suggest(self.store.calls(), schemas, [r["spec"] for r in self.store.tools().values()])
+        return miner.suggest(self.store.calls(limit=limit), schemas, [r["spec"] for r in self.store.tools().values()])
 
     async def perpetual_suggest(self):
         found = self.suggestions()
@@ -250,7 +279,7 @@ class Perpetual:
             out.append("\n".join(lines))
         return text_result("\n\n".join(out))
 
-    async def perpetual_create_tool(self, suggestion, steps, name, description, ask_for=()):
+    async def perpetual_create_tool(self, suggestion, steps, name, description, ask_for=(), show_steps=()):
         found = self.suggestions()
         if not 1 <= suggestion <= len(found):
             raise ValueError("No such suggestion. Call perpetual_suggest again.")
@@ -261,6 +290,10 @@ class Perpetual:
             raise ValueError("name must be snake_case, 3 to 41 characters")
         if name in self.own or name in self.routes or name in self.store.tools():
             raise ValueError(f"A tool named {name} already exists")
+        count = len(spec["steps"])
+        if not all(isinstance(n, int) and 1 <= n <= count for n in show_steps):
+            raise ValueError(f"show_steps must be step numbers from 1 to {count}")
+        spec["show"] = sorted(set(show_steps)) or [count]
         for item in ask_for:
             n, _, key = item.partition(".")
             step = spec["steps"][int(n) - 1] if n.isdigit() and 1 <= int(n) <= len(spec["steps"]) else None
@@ -284,7 +317,8 @@ class Perpetual:
         lines = [f"{n}: " + ("connected" if n in self.clients else self.errors.get(n, "still starting"))
                  for n in self.servers] or ["No servers configured."]
         for name, row in self.store.tools().items():
-            lines.append(f"{name}: {len(row['spec']['steps'])} steps, used {row['calls']} times, {row['failures']} failed")
+            lines.append(f"{name}: {len(row['spec']['steps'])} steps, used {row['calls']} times, {row['failures']} failed, "
+                         f"kept about {row['hidden_chars'] // 4:,} tokens of step output out of the conversation")
         return text_result("\n".join(lines))
 
     async def perpetual_forget(self):

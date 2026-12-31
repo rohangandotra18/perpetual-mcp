@@ -64,3 +64,14 @@ def test_optional_argument_and_hidden_secret(tmp_path):
     store.log("s", "a", {"password": "hunter2"}, {"nested": [{"access_token": "abc"}]}, True)
     assert store.calls()[0]["args"] == {"password": HIDDEN}
     assert b"hunter2" not in (tmp_path / "perpetual.db").read_bytes() + (tmp_path / "perpetual.db-wal").read_bytes()
+
+
+def test_traces_values_through_a_big_result(tmp_path):
+    """Search results from real servers are often over 20,000 characters, most of it page text."""
+    store = Store(tmp_path)
+    for i in range(3):
+        url = f"https://example.com/docs/page-{i}"
+        store.log("s", "a", {"q": f"question {i}"}, {"results": [{"content": "x" * 9_000, "url": url}] * 5}, True)
+        store.log("s", "b", {"url": url}, {"text": "page"}, True)
+    [s] = miner.suggest(store.calls(), SCHEMAS)
+    assert s["steps"][1]["args"]["url"] == {"from_step": 0, "path": ["results", 0, "url"]}

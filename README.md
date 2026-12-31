@@ -2,7 +2,9 @@
 
 An MCP server that watches the steps your agent repeats and turns them into one tool.
 
-It sits between your agent (Claude Code, Claude Desktop, Cursor) and the MCP servers you already use. It passes every call through and keeps a log on your computer. When the same steps have run three times, your agent can offer to combine them.
+It sits between your agent (Claude Code, Claude Desktop, Cursor) and the MCP servers you already use. It passes every call through and keeps a log on your computer. When the same steps have run three times, it tells your agent, which can offer to combine them.
+
+In a [test on Microsoft's live documentation server](#does-it-save-tokens), a combined tool returned the same page with 57% fewer tokens and half the calls.
 
 It grew out of [Perpetual](https://github.com/rohangandotra18/perpetual), a hackathon agent built by [Rohan Gandotra](https://github.com/rohangandotra18) and [sharique2004](https://github.com/sharique2004). That version ran on nine demo tools and needed MongoDB Atlas and a Gemini key. This one is new code that works with real MCP servers and needs neither.
 
@@ -22,7 +24,7 @@ Suggestion 1, repeated 3 times:
        text: from step 2, summary
 ```
 
-Once you agree, the agent creates `post_ticket_history`. It takes one input, `customer`, and runs all three steps in one call.
+Once you agree, the agent creates `post_ticket_history`. It takes one input, `customer`, and runs all three steps in one call. Only the last step's result comes back unless you ask for others.
 
 ## Install
 
@@ -61,6 +63,22 @@ claude mcp add --scope user perpetual -- uvx --from git+https://github.com/rohan
 | `perpetual_status` | Shows connected servers and how often each created tool was used. |
 | `perpetual_forget` | Deletes the call log. |
 
+## Does it save tokens?
+
+It can, when an early step returns a lot of text that is only needed to find the next step. The combined tool keeps that text out of the conversation.
+
+The chore measured here is searching Microsoft Learn and opening the top result, for 10 questions not used to build the tool:
+
+| | Step by step | Combined tool |
+|---|---|---|
+| Tool calls | 20 | 10 |
+| Tokens reaching the agent (estimated) | 103,354 | 44,728 |
+| Same page returned | | 10 of 10 |
+
+Savings per question ranged from 36% to 86%. Run it yourself with `uv run python benchmarks/docs_lookup.py`; the pages are live, so numbers will move.
+
+What this does not show: tokens are estimated as characters divided by 4, only tool calls and results are counted, and no language model was involved. It also assumes the top result is the one you want. Perpetual's own tools add about 640 tokens of descriptions, so it costs more than it saves if you never repeat a chore. `perpetual_status` shows your own running total.
+
 ## How it finds a tool
 
 It looks for sequences of 2 to 8 calls that succeeded at least three times. It then compares each argument across those runs:
@@ -80,6 +98,8 @@ There is no language model inside Perpetual. Your agent only names the tool.
 
 ## Limits
 
+- A suggestion is offered once. After that, call `perpetual_suggest` to see it again.
+- Results over 20,000 characters are logged with their long text shortened.
 - Tools run in a straight line, with no branches or loops.
 - A value that happened to be the same three times is treated as fixed. Dates are the usual case, so check them. Your agent can turn any fixed value into an input.
 - It passes tools through, but not prompts, resources or questions from the servers behind it. Servers that need a browser sign-in are not supported.

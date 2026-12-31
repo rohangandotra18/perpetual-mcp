@@ -1,12 +1,14 @@
 """End to end: a real client talks to Perpetual over stdio, which talks to a real server over stdio."""
 import asyncio
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
 from mcp import Client, StdioServerParameters
 
 from perpetual_mcp.server import load_servers
+from perpetual_mcp.store import Store
 
 OFFICE = str(Path(__file__).with_name("office_server.py"))
 STEPS = ["office__find_ticket", "office__ticket_history", "office__post_note"]
@@ -108,3 +110,55 @@ def test_config_skips_only_perpetual_itself(tmp_path):
         "me": {"command": "uvx", "args": ["--from", "x", "perpetual-mcp"]},
         "other": {"command": "/code/perpetual-mcp/bin/python", "args": ["a.py"]}}}))
     assert list(load_servers(cfg)) == ["other"]
+
+
+def test_offers_once_and_returns_only_the_steps_asked_for(tmp_path):
+    async def go():
+        async with Client(params(tmp_path)) as client:
+            for customer in ("acme", "globex", "initech"):
+                await chore(client, customer)
+            find = ("office__find_ticket", {"customer": "hooli"})
+            first = await client.call_tool(*find)
+            assert "have run 3 times" in text(first) and '"open"' in first.content[0].text
+            assert "[Perpetual]" not in text(await client.call_tool(*find))
+
+            base = {"suggestion": 1, "steps": STEPS, "description": "d"}
+            assert (await client.call_tool("perpetual_create_tool", {**base, "name": "bad", "show_steps": [4]})).is_error
+            assert not (await client.call_tool("perpetual_create_tool", {**base, "name": "quiet"})).is_error
+            out = text(await client.call_tool("quiet", {"customer": "umbrella"}))
+            assert "Step 3" in out and "Step 1" not in out and '"owner"' not in out
+            status = text(await client.call_tool("perpetual_status", {}))
+            assert "kept about" in status and "about 0 tokens" not in status
+    asyncio.run(asyncio.wait_for(go(), 50))
+
+
+def test_a_failed_step_still_shows_what_ran(tmp_path):
+    async def go():
+        async with Client(params(tmp_path)) as client:
+            for customer in ("acme", "globex", "initech"):
+                await chore(client, customer)
+            made = await client.call_tool("perpetual_create_tool", {
+                "suggestion": 1, "steps": STEPS, "name": "strict", "description": "d", "ask_for": ["2.limit"]})
+            assert not made.is_error, text(made)
+            bad = await client.call_tool("strict", {"customer": "hooli", "limit": "many"})
+            assert bad.is_error and "Stopped at step 2" in text(bad) and "Step 1, office__find_ticket" in text(bad)
+    asyncio.run(asyncio.wait_for(go(), 50))
+
+
+def test_unset_environment_variable_is_reported(tmp_path):
+    async def go():
+        async with Client(params(tmp_path, gh={"command": "x", "env": {"T": "${NO_SUCH_VAR_HERE}"}})) as client:
+            assert "NO_SUCH_VAR_HERE is not set" in text(await client.call_tool("perpetual_status", {}))
+    asyncio.run(asyncio.wait_for(go(), 50))
+
+
+def test_opens_a_database_from_the_first_version(tmp_path):
+    db = sqlite3.connect(tmp_path / "perpetual.db")
+    db.execute("create table tools (name text primary key, spec text, created real, "
+               "calls integer default 0, failures integer default 0, last_used real)")
+    db.execute("insert into tools (name, spec, created) values ('old', '{}', 1)")
+    db.commit()
+    db.close()
+    store = Store(tmp_path)
+    store.record_use("old", True, 40)
+    assert store.tools()["old"]["hidden_chars"] == 40
